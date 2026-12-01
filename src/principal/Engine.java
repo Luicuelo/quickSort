@@ -1,122 +1,152 @@
 package principal;
 
 import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.Objects;
+import java.util.Queue;
 
 /**
  * Animation engine: owns the queue of sorting actions, the playback modes
  * (iterate / step / stop) and the audio feedback.
  * <p>
- * The engine is plain Java: it talks to the drawing surface through
- * {@link SortView} and to the audio through {@link Sound}, so it has no
- * dependency on JavaFX or on the Java Sound API. It also acts as the
- * {@link SortListener} of the running algorithm, translating reported
- * operations into queued {@link Action}s.
+ * Plain Java: it draws through {@link SortRenderer} and sounds through
+ * {@link Sound}. It is also the receiver of the operations the running algorithm
+ * reports: each report only builds and queues one {@link Action}; the clock fed
+ * by {@link Clock.FrameTimer} decides when each moment fires.
  * </p>
  * <p>
- * Key invariant: the displayed array ({@code displayValues}) is only mutated
- * while playing back queued actions, never while enqueuing them. This keeps
- * the visualization consistent with the algorithm's step order, even for
- * algorithms like MergeSort that rewrite ranges without swaps.
+ * Each operation kind has its own {@code Action} subclass, which names its
+ * durations: an initial moment at tick 0, {@code middleRepetitions} middle
+ * moments every {@code middleTicks} ticks, and a final one once the last of them
+ * has been held for {@code holdTicks}. Phases never overlap and only one action
+ * plays at a time, so one shared counter times them all.
+ * </p>
+ * <p>
+ * Key invariant: the values of {@link State} change only during playback, never
+ * while enqueuing, so every visible effect runs from {@link Action#start()} and
+ * {@link Action#tick()} and the screen follows the algorithm's step order.
  * </p>
  */
-public class Engine implements SortListener {
-
-    /** Animation stages per action type: playback policy, not algorithm data. */
-    private static final int SWAP_STAGES = 10;
-    private static final int PIVOT_STAGES = 4;
-    /** Comparisons hold their markers for several frames so they can be read. */
-    private static final int COMPARE_STAGES = 6;
-    /** Short beat so a newly selected subarray is visible before it is worked on. */
-    private static final int RANGE_STAGES = 2;
-    /** Darkening applied to bars outside the active subarray. */
-    private static final double OUT_OF_RANGE_DARKNESS = 0.55;
-    /** Maximum darkening applied during the swap pulse effect. */
-    private static final double MAX_DARKEN_FACTOR = 0.6;
+public class Engine {
 
     /**
-     * A single sorting operation to be animated. Pure, immutable data: each
-     * variant carries exactly the parameters it needs, nothing more.
+     * The run of one operation: an initial moment at tick 0, {@code middle}
+     * repeated {@code middleRepetitions} times every {@code middleTicks} ticks,
+     * and a final one once the screen has held the last beat for
+     * {@code holdTicks}. A run lasts
+     * {@code middleTicks * middleRepetitions + holdTicks} ticks.
+     * <p>
+     * {@code middleRepetitions} is the declared duration and does not change
+     * during a run; {@code repetition} is the 0-based index of the beat being
+     * taken, which is what a middle moment needs to know which bar it shows. The
+     * shared {@code period} counter times both delayed moments: the tick that ends
+     * a beat reopens it for the next beat, or for the hold after the last one.
+     * </p>
+     * <p>
+     * A subclass names its durations to this constructor, keeps the target it was
+     * built with, and overrides the moments it has. The short constructor is for
+     * kinds with no middle moment.
+     * </p>
      */
-    public sealed interface Action {
+    abstract class Action<T> {
 
-        /** Exchange of the elements at indices {@code i} and {@code j}. */
-        record Swap(int i, int j) implements Action {
+        /** Ticks one middle beat waits for the next. */
+        private final long middleTicks;
+        /** Beats declared for the run: the total {@code repetition} counts up to. */
+        private final int middleRepetitions;
+        /** Ticks the last middle beat is held before the run closes. */
+        private final long holdTicks;
+
+        /** The indices, window or snapshot this operation works on. */
+        protected final T target;
+        /** 0-based index of the beat being taken right now. */
+        protected int repetition;
+
+        Action(long middleTicks, int middleRepetitions, long holdTicks, T target) {
+            this.middleTicks = middleTicks;
+            this.middleRepetitions = middleRepetitions;
+            this.holdTicks = holdTicks;
+            this.target = target;
         }
 
-        /** Comparison between the elements at indices {@code i} and {@code j}. */
-        record Compare(int i, int j) implements Action {
+        /** Opens a run with no middle moment: {@code holdTicks} of screen, then close. */
+        Action(long holdTicks, T target) {
+            this(0, 0, holdTicks, target);
         }
 
-        /** Highlight of the pivot element at {@code index}. */
-        record Pivot(int index) implements Action {
+        /** Opens the run: fires the initial moment and starts its first period. */
+        void start() {
+            initial();
+            repetition = 0;
+            // With no beats declared, the run is nothing but its hold.
+            period.start(middleRepetitions == 0 ? holdTicks : middleTicks);
         }
 
-        /** Activation of the subarray {@code [low, high]} the algorithm works on. */
-        record Range(int low, int high) implements Action {
+        /** Moment at tick 0: what the operation declares on screen. */
+        void initial() {
         }
 
-        /**
-         * Progressive redraw of the range {@code [start, end]} after a rewrite
-         * without swaps. The snapshot is captured at enqueue time and never
-         * exposes its internal array.
-         */
-        record RefreshRange(int start, int end, int[] snapshot) implements Action {
+        /** Moment that fires once per {@code middleTicks} ticks, a fixed number of times. */
+        void middle() {
+        }
 
-            public RefreshRange {
-                // Defensive copy: the algorithm keeps mutating its array afterwards
-                snapshot = snapshot.clone();
+        /** Moment that closes the run, once the hold has elapsed. */
+        void finish() {
+        }
+
+        /** @return {@code true} when the final moment has run and the action is over */
+        boolean tick() {
+            if (!period.trigger()) {
+                return false;             // this tick nothing was due
             }
-
-            /** @return the snapshot value at {@code index} without exposing the array */
-            public int valueAt(int index) {
-                return snapshot[index];
+            if (repetition < middleRepetitions) {
+                middle();                 // one of the declared beats
+                repetition++;
+                // The last beat reopens the counter for the hold on the same tick
+                // it lands, so the hold begins exactly where the beat ended.
+                period.start(repetition == middleRepetitions ? holdTicks : middleTicks);
+                return false;
             }
-
-            @Override
-            public int[] snapshot() {
-                return snapshot.clone();
-            }
+            finish();                     // what ran out was the hold
+            return true;
         }
     }
 
-    /** Queue entry: an action plus its remaining animation stages. */
-    private static final class Playback {
-        final Action action;
-        final int totalStages;
-        int stagesLeft;
-
-        Playback(Action action, int totalStages) {
-            this.action = action;
-            this.totalStages = totalStages;
-            this.stagesLeft = totalStages;
-        }
+    /** Indices touched by a swap, a comparison or a range. */
+    private record Pair(int i, int j) {
     }
 
-    private final SortView view;
+    /** A rewritten range and the array state right after the rewrite. */
+    private record Refresh(int start, int end, int[] snapshot) {
+    }
+
+    private final SortRenderer sortRenderer;
     private final Sound sound;
-    private final Deque<Playback> queue = new ArrayDeque<>();
+    /** Tells the actions' time; reset per run so a restart drops every period. */
+    private final Clock clock = new Clock();
+    /**
+     * The engine's one counter, shared by every action: only one action plays at a
+     * time and its phases follow one another, so a single period is ever open and
+     * each action declares its length when it opens it.
+     */
+    private final Clock.Counter period = clock.newCounter();
+    /** Actions reported and not played yet, in report order. */
+    private final Queue<Action<?>> queue = new ArrayDeque<>();
 
-    /** The array currently shown on screen; mutated only during playback. */
-    private int[] displayValues;
-    /** Bar currently marked as pivot; stays highlighted until the next pivot. */
-    private int pivotIndex = -1;
-    /** Subarray currently being worked on; bars outside it are shown dimmed. */
-    private int activeLow;
-    private int activeHigh;
-    /** Bars currently tinted by the last comparison; kept steady across
-     * consecutive comparisons so shared bars never flicker. */
-    private int comparedFirst = -1;
-    private int comparedSecond = -1;
+    /** The action currently on screen, or {@code null} when none is playing. */
+    private Action<?> currentAction;
+
+    /** The values on screen and the marks on the bars; mutated only during playback. */
+    private final State state;
     /** Run policy: when false, comparisons show baseline markers only. */
     private boolean tintComparisons = true;
     private boolean running = false;
-    private boolean stepPending = false;
+    /** Auto-stop request: pause as soon as the action on screen closes. */
+    private boolean autoStop = false;
 
-    public Engine(SortView view, Sound sound) {
-        this.view = Objects.requireNonNull(view, "view cannot be null");
+    public Engine(SortRenderer sortRenderer, Sound sound, State state) {
+        this.sortRenderer = Objects.requireNonNull(sortRenderer, "sortRenderer cannot be null");
         this.sound = Objects.requireNonNull(sound, "sound cannot be null");
+        this.state = Objects.requireNonNull(state, "state cannot be null");
     }
 
     /**
@@ -128,49 +158,105 @@ public class Engine implements SortListener {
      */
     public void prepare(int[] values, boolean tintComparisons) {
         queue.clear();
+        currentAction = null;
+        clock.reset();
         running = false;
-        stepPending = false;
-        pivotIndex = -1;
-        comparedFirst = -1;
-        comparedSecond = -1;
+        autoStop = false;
         this.tintComparisons = tintComparisons;
-        displayValues = values.clone();
-        activeLow = 0;
-        activeHigh = values.length - 1;
-        view.clear();
-        view.drawBars(displayValues);
-        view.present();
+        state.begin(values);
+        sortRenderer.clear();
+        sortRenderer.drawBars();
+        sortRenderer.present();
     }
 
-    // ---- SortListener: algorithms report here; only enqueuing happens ----
-
-    @Override
-    public void onSwap(int i, int j) {
-        enqueue(new Action.Swap(i, j), SWAP_STAGES);
+    /**
+     * Pulls the next queued action, opens its run and hands it the screen.
+     *
+     * @return the action now playing, or {@code null} when nothing is pending
+     */
+    private Action<?> pullAndStart() {
+        Action<?> next = queue.poll();
+        if (next == null) {
+            return null;
+        }
+        next.start();
+        return next;
     }
 
-    @Override
-    public void onCompare(int i, int j) {
-        enqueue(new Action.Compare(i, j), COMPARE_STAGES);
+    // ---- Reported operations: the running algorithm calls these; only an action is queued ----
+
+    /**
+     * Reports that the elements at indices {@code i} and {@code j} were swapped.
+     */
+    void onSwap(int i, int j) {
+        queue.add(new SwapAction(new Pair(i, j)));
     }
 
-    @Override
-    public void onPivot(int index) {
-        enqueue(new Action.Pivot(index), PIVOT_STAGES);
+    /**
+     * Reports a comparison between the elements at indices {@code i} and {@code j}.
+     */
+    void onCompare(int i, int j) {
+        queue.add(new CompareAction(new Pair(i, j)));
     }
 
-    @Override
-    public void onRange(int low, int high) {
-        enqueue(new Action.Range(low, high), RANGE_STAGES);
+    /**
+     * Reports that the element at {@code index} is acting as pivot.
+     */
+    void onPivot(int index) {
+        queue.add(new PivotAction(index));
     }
 
-    @Override
-    public void onRangeRefresh(int start, int end, int[] snapshot) {
-        enqueue(new Action.RefreshRange(start, end, snapshot), Math.max(1, end - start + 1));
+    /**
+     * Reports that the bar at {@code index} is parked as the swap candidate: it is
+     * known to need an exchange and waits for its counterpart. The mark persists
+     * until the bar is swapped, surviving the operations reported in between.
+     * <p>
+     * There is only one candidate at a time: reporting a new one releases whichever
+     * bar held the mark.
+     * </p>
+     *
+     * @param index the parked bar
+     */
+    void onCandidate(int index) {
+        queue.add(new CandidateAction(index));
     }
 
-    private void enqueue(Action action, int totalStages) {
-        queue.addLast(new Playback(action, totalStages));
+    /**
+     * Reports that the element at {@code index} is in its final position: the
+     * algorithm will never move it again, so it can be shown as settled.
+     * <p>
+     * Only algorithms with that invariant report it: InsertionSort keeps its sorted
+     * prefix open, and MergeSort rewrites every merged block at the level above.
+     * </p>
+     *
+     * @param index the position that is now final
+     */
+    void onSettled(int index) {
+        queue.add(new SettledAction(index));
+    }
+
+    /**
+     * Reports the subarray {@code [low, high]} the algorithm is about to work
+     * on. Elements outside this range are inactive (already placed or not yet
+     * reached) and may be shown dimmed.
+     */
+    void onRange(int low, int high) {
+        queue.add(new RangeAction(new Pair(low, high)));
+    }
+
+    /**
+     * Reports that the range {@code [start, end]} was rewritten without swaps
+     * (for example, the merge step of MergeSort).
+     *
+     * @param start    first index of the rewritten range
+     * @param end      last index of the rewritten range (inclusive)
+     * @param snapshot the full array state right after the rewrite; it is copied
+     *                 here because the algorithm keeps mutating its array
+     *                 afterwards
+     */
+    void onRangeRefresh(int start, int end, int[] snapshot) {
+        // Defensive copy: the algorithm keeps mutating its array afterwards
+        queue.add(new RefreshAction(new Refresh(start, end, snapshot.clone())));
     }
 
     // ---- Playback modes ----
@@ -178,223 +264,262 @@ public class Engine implements SortListener {
     /** Activates continuous playback until {@link #stopIteration()}. */
     public void iterate() {
         running = true;
+        autoStop = false;
     }
 
     /** Pauses continuous playback; the queue is preserved. */
     public void stopIteration() {
         running = false;
-    }
-
-    /** Requests a single animation stage, useful for step-by-step study. */
-    public void step() {
-        stepPending = true;
+        autoStop = false;
     }
 
     /**
-     * Advances the animation by one stage if a playback mode is active.
-     * Called once per frame by the application's animation loop.
+     * Plays one action and pauses by itself: playback runs with its normal
+     * animation, and {@link #tick()} stops it as soon as the action on screen
+     * closes. When nothing is playing the next queued action is taken instead.
+     */
+    public void step() {
+        running = true;
+        autoStop = true;
+    }
+
+    /**
+     * Advances the animation by one tick when a playback mode is active, driven
+     * by the application's loop through {@link Clock.FrameTimer}. While paused the
+     * clock does not advance either, so a pause freezes the actions mid-animation.
      */
     public void tick() {
-        if (!running && !stepPending) {
+        if (!running) return;
+
+        clock.tick();
+        if (currentAction == null) currentAction = pullAndStart();
+        if (currentAction == null) {
+            // Nothing on screen and nothing queued: there is nothing left to play
+            running = false;
             return;
         }
-        stepPending = false;
-        Playback playback = queue.peekFirst();
-        if (playback == null || displayValues == null) {
-            return;
-        }
-        if (playStage(playback)) {
-            queue.pollFirst();
-            if (queue.isEmpty()) {
-                finishRun();
+
+        boolean actionFinished = currentAction.tick();
+        if (actionFinished) {
+            currentAction = null;
+            if (autoStop) {
+                autoStop = false;
+                running = false;
             }
+            // Nothing queued behind it: the run is over
+            if (queue.isEmpty()) finishRun();
         }
-        view.present();
+        sortRenderer.present();
     }
 
-    /** Restores the normal appearance once the whole run has been played back. */
+    // ---- The kinds of action: one class each, with its target and its moments ----
+
+    /** Exchanges two bars: a dim pair first, the exchange, then the semantic colors. */
+    private final class SwapAction extends Action<Pair> {
+
+        /** Working intensity while the pair is still being weighed. */
+        private static final double DIM_INTENSITY = 0.45;
+        /** Working intensity while the exchange itself is being shown. */
+        private static final double SWAP_INTENSITY = 1;
+
+        /** The exchange lands on tick 6 and holds 6 more ticks before settling back. */
+        SwapAction(Pair swap) {
+            super(6, 1, 6, swap);
+        }
+
+        /** Paints the pair dim, so the swap reads as a decision still being weighed. */
+        @Override
+        void initial() {
+            sortRenderer.drawWorkingBar(target.i(), DIM_INTENSITY);
+            sortRenderer.drawWorkingBar(target.j(), DIM_INTENSITY);
+        }
+
+        /** The exchange lands and the pair lights up fully. */
+        @Override
+        void middle() {
+            int i = target.i();
+            int j = target.j();
+            int temp = state.values()[i];
+            state.values()[i] = state.values()[j];
+            state.values()[j] = temp;
+            // The marks are bars too: they travel with their value, a
+            // consumed candidate excepted; the distance sets the tone
+            state.marks().swap(i, j);
+            sound.playTone(normalizedPitch(Math.abs(j - i)));
+            sortRenderer.drawWorkingBar(i, SWAP_INTENSITY);
+            sortRenderer.drawWorkingBar(j, SWAP_INTENSITY);
+        }
+
+        /** Restores the semantic appearance (pivot / candidate / settled / range). */
+        @Override
+        void finish() {
+            sortRenderer.drawBar(target.i());
+            sortRenderer.drawBar(target.j());
+        }
+    }
+
+    /**
+     * Shows a comparison: the markers under the two bars and, when the run policy
+     * asks for it, their tint. The pivot keeps its highlight and a waiting
+     * candidate its flag. The closing repaint of the two bars erases the markers,
+     * because painting a bar clears the marker under it.
+     */
+    private final class CompareAction extends Action<Pair> {
+
+        /** Working intensity while an element is only being compared. */
+        private static final double COMPARE_INTENSITY = 0.45;
+
+        /** No middle moment: the markers hold for 6 ticks. */
+        CompareAction(Pair comparison) {
+            super(6, comparison);
+        }
+
+        @Override
+        void initial() {
+            int first = target.i();
+            int second = target.j();
+            // The tint comes first: painting a bar clears the marker under it
+            if (tintComparisons) {
+                if (!state.marks().isMarked(first)) {
+                    sortRenderer.drawWorkingBar(first, COMPARE_INTENSITY);
+                }
+                if (!state.marks().isMarked(second)) {
+                    sortRenderer.drawWorkingBar(second, COMPARE_INTENSITY);
+                }
+            }
+            sortRenderer.drawComparisonMarkers(first, second);
+        }
+
+        /** Leaves the two bars in their semantic color, which clears their markers. */
+        @Override
+        void finish() {
+            sortRenderer.drawBar(target.i());
+            sortRenderer.drawBar(target.j());
+        }
+    }
+
+    /** Highlights the element the current partition is being decided against. */
+    private final class PivotAction extends Action<Integer> {
+
+        /** Flashes three times, once per tick. */
+        PivotAction(Integer index) {
+            super(1, 3, 1, index);
+        }
+
+        /** Marks the new pivot, releasing the bar that held the mark before. */
+        @Override
+        void initial() {
+            int released = state.marks().put(target, State.BarState.PIVOT);
+            if (released >= 0) {
+                sortRenderer.drawBar(released);
+            }
+            sortRenderer.drawBar(target);
+        }
+
+        /** Flashes the pivot on alternating ticks: darker on even beats. */
+        @Override
+        void middle() {
+            if (repetition % 2 == 0) {
+                // The renderer finds the bar: only one can be the pivot
+                sortRenderer.drawPivotFlash();
+            } else {
+                sortRenderer.drawBar(target);
+            }
+        }
+    }
+
+    /** Parks a bar as the swap candidate waiting for its counterpart. */
+    private final class CandidateAction extends Action<Integer> {
+
+        /** One tick: the candidate flag persists on its own afterwards. */
+        CandidateAction(Integer index) {
+            super(1, index);
+        }
+
+        /** The mark lives on the model, so later comparisons cannot erase it. */
+        @Override
+        void initial() {
+            int released = state.marks().put(target, State.BarState.CANDIDATE);
+            if (released >= 0) {
+                sortRenderer.drawBar(released);
+            }
+            sortRenderer.drawBar(target);
+        }
+    }
+
+    /** Declares a position final. */
+    private final class SettledAction extends Action<Integer> {
+
+        /** One tick: the settled flag persists on its own afterwards. */
+        SettledAction(Integer index) {
+            super(1, index);
+        }
+
+        /** A final position cannot be waiting for an exchange, nor be the element
+         * being partitioned, so the mark it had gives way. */
+        @Override
+        void initial() {
+            state.marks().put(target, State.BarState.SETTLED);
+            sortRenderer.drawBar(target);
+        }
+    }
+
+    /** Narrows the screen to the subarray the algorithm is about to work on. */
+    private final class RangeAction extends Action<Pair> {
+
+        /** Two ticks, so the new window is visible before it is worked on. */
+        RangeAction(Pair range) {
+            super(2, range);
+        }
+
+        /** Bars inside the window keep their color, bars outside are dimmed. */
+        @Override
+        void initial() {
+            state.marks().setWindow(target.i(), target.j());
+            for (int i = 0; i < state.values().length; i++) {
+                sortRenderer.drawBar(i);
+            }
+        }
+    }
+
+    /**
+     * Redraws a range that was rewritten without swaps, one bar per tick from the
+     * snapshot taken after the rewrite. The only action whose run length follows
+     * from its target: one beat per rewritten bar.
+     */
+    private final class RefreshAction extends Action<Refresh> {
+
+        /** One beat per rewritten bar, plus one tick of hold before it closes. */
+        RefreshAction(Refresh rewrite) {
+            super(1, rewrite.end() - rewrite.start() + 1, 1, rewrite);
+        }
+
+        /** Brings one more bar up to the state the rewrite left it in. */
+        @Override
+        void middle() {
+            int index = target.start() + repetition;
+            state.values()[index] = target.snapshot()[index];
+            // The rewrite replaced the bar's value, so no mark on it can still hold
+            state.marks().release(index);
+            sortRenderer.drawBar(index);
+            if (target.end() - target.start() > 2) {
+                sound.playTone(normalizedPitch(index - target.start()));
+            }
+        }
+    }
+
+    // ---- Shared state helpers ----
+
+    /** Restores the plain array frame once the whole run has been played back. */
     private void finishRun() {
-        pivotIndex = -1;
-        activeLow = 0;
-        activeHigh = displayValues.length - 1;
-        for (int i = 0; i < displayValues.length; i++) {
-            redrawBar(i);
-        }
-        clearComparisonTints();
-    }
-
-    /** Restores the bars tinted by the last comparison and clears the markers. */
-    private void clearComparisonTints() {
-        if (comparedFirst >= 0) {
-            redrawBar(comparedFirst);
-            comparedFirst = -1;
-        }
-        if (comparedSecond >= 0) {
-            redrawBar(comparedSecond);
-            comparedSecond = -1;
-        }
-        view.clearComparison();
-    }
-
-    /**
-     * Redraws a bar with its current semantic appearance: pivot highlight,
-     * dimmed if outside the active subarray, normal otherwise.
-     */
-    private void redrawBar(int index) {
-        if (index == pivotIndex) {
-            view.drawPivotBar(index, displayValues[index], false);
-        } else {
-            boolean outside = index < activeLow || index > activeHigh;
-            view.drawBar(index, displayValues[index], outside ? OUT_OF_RANGE_DARKNESS : 0);
-        }
-    }
-
-    /**
-     * Plays one stage of the given action.
-     *
-     * @return true when the action has no stages left
-     */
-    private boolean playStage(Playback playback) {
-        Action action = playback.action;
-        if (action instanceof Action.Swap swap) {
-            playSwap(swap, playback);
-        } else if (action instanceof Action.Compare compare) {
-            playCompare(compare, playback);
-        } else if (action instanceof Action.Pivot pivot) {
-            playPivot(pivot, playback);
-        } else if (action instanceof Action.Range range) {
-            playRange(range, playback);
-        } else if (action instanceof Action.RefreshRange refresh) {
-            playRefreshRange(refresh, playback);
-        }
-        playback.stagesLeft--;
-        return playback.stagesLeft <= 0;
-    }
-
-    /** Animates a swap with a darkening pulse; the visible exchange happens
-     * at the midpoint of the animation. */
-    private void playSwap(Action.Swap swap, Playback playback) {
-        int stage = playback.stagesLeft;
-        if (stage == playback.totalStages) {
-            clearComparisonTints();
-        }
-        if (stage == playback.totalStages / 2) {
-            int temp = displayValues[swap.i()];
-            displayValues[swap.i()] = displayValues[swap.j()];
-            displayValues[swap.j()] = temp;
-            // The pivot marker follows its bar when the pivot itself is swapped
-            if (pivotIndex == swap.i()) {
-                pivotIndex = swap.j();
-            } else if (pivotIndex == swap.j()) {
-                pivotIndex = swap.i();
-            }
-            sound.playTone(normalizedPitch(Math.abs(swap.j() - swap.i())));
-        }
-        double darkness = pulseDarkness(playback.totalStages, stage);
-        view.drawBar(swap.i(), displayValues[swap.i()], darkness);
-        view.drawBar(swap.j(), displayValues[swap.j()], darkness);
-        // Restore the semantic appearance (pivot highlight / range) at the end
-        if (stage == 1) {
-            redrawBar(swap.i());
-            redrawBar(swap.j());
-        }
-    }
-
-    /** Shows the comparison markers and, when the run policy asks for it,
-     * tints the compared bars, keeping shared bars steady across consecutive
-     * comparisons to avoid flicker; the pivot keeps its orange highlight. */
-    private void playCompare(Action.Compare compare, Playback playback) {
-        if (playback.stagesLeft != playback.totalStages) {
-            return;
-        }
-        int first = compare.i();
-        int second = compare.j();
-        view.showComparison(first, second);
-        if (!tintComparisons) {
-            return; // markers only: bars keep their normal appearance
-        }
-        // Restore only the bars that are no longer part of the comparison
-        if (comparedFirst >= 0 && comparedFirst != first && comparedFirst != second) {
-            redrawBar(comparedFirst);
-        }
-        if (comparedSecond >= 0 && comparedSecond != first && comparedSecond != second) {
-            redrawBar(comparedSecond);
-        }
-        comparedFirst = first;
-        comparedSecond = second;
-        if (first != pivotIndex) {
-            view.drawComparedBar(first, displayValues[first], true);
-        }
-        if (second != pivotIndex) {
-            view.drawComparedBar(second, displayValues[second], false);
-        }
-    }
-
-    /** Marks the new pivot with a brief flash, then a persistent highlight;
-     * the previous pivot bar is restored to its normal appearance. */
-    private void playPivot(Action.Pivot pivot, Playback playback) {
-        if (playback.stagesLeft == playback.totalStages) {
-            clearComparisonTints();
-        }
-        if (playback.stagesLeft == playback.totalStages && pivotIndex >= 0 && pivotIndex != pivot.index()) {
-            int previous = pivotIndex;
-            pivotIndex = -1;
-            redrawBar(previous);
-        }
-        pivotIndex = pivot.index();
-        boolean flash = playback.stagesLeft % 2 == 0;
-        view.drawPivotBar(pivot.index(), displayValues[pivot.index()], flash);
-    }
-
-    /** Highlights the subarray the algorithm is about to work on: bars inside
-     * keep their normal color, bars outside are dimmed. */
-    private void playRange(Action.Range range, Playback playback) {
-        if (playback.stagesLeft != playback.totalStages) {
-            return;
-        }
-        activeLow = range.low();
-        activeHigh = range.high();
-        for (int i = 0; i < displayValues.length; i++) {
-            redrawBar(i);
-        }
-        clearComparisonTints();
-    }
-
-    /** Redraws one bar per stage from the snapshot taken after the rewrite. */
-    private void playRefreshRange(Action.RefreshRange refresh, Playback playback) {
-        if (playback.stagesLeft == playback.totalStages) {
-            clearComparisonTints();
-        }
-        int index = refresh.start() + (playback.totalStages - playback.stagesLeft);
-        if (index <= refresh.end()) {
-            displayValues[index] = refresh.valueAt(index);
-            view.drawBar(index, displayValues[index], 0);
-            if (index == pivotIndex) {
-                // The rewrite may have replaced the pivot value at this position
-                pivotIndex = -1;
-            }
-            if (refresh.end() - refresh.start() > 2) {
-                sound.playTone(normalizedPitch(index - refresh.start()));
-            }
-        }
+        state.clearMarks();
+        // The run is over, so the array goes back to its plain colors
+        sortRenderer.drawBars();
     }
 
     /** Maps a distance to a pitch in [0, 1]: nearby elements sound bass,
      * distant elements sound high. */
     private double normalizedPitch(int distance) {
-        return distance / (double) Math.max(1, displayValues.length);
-    }
-
-    /**
-     * Darkening factor for the swap pulse: 0 at the first and last stage,
-     * rising smoothly to {@link #MAX_DARKEN_FACTOR} at the midpoint.
-     */
-    private static double pulseDarkness(int totalStages, int stage) {
-        if (stage == totalStages || stage == 1) {
-            return 0;
-        }
-        double progress = (double) (totalStages - stage) / totalStages;
-        double pulse = progress <= 0.5 ? progress * 2 : (1 - progress) * 2;
-        return MAX_DARKEN_FACTOR * pulse;
+        return distance / (double) Math.max(1, state.values().length);
     }
 }

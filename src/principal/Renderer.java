@@ -2,39 +2,29 @@ package principal;
 
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.image.PixelFormat;
-import javafx.scene.image.PixelWriter;
-import javafx.scene.image.WritableImage;
 import javafx.scene.image.WritablePixelFormat;
 import javafx.scene.paint.Color;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 /**
- * JavaFX drawing surface for the sorting visualization.
+ * Off-screen pixel surface for the bar grid: geometry and primitives only.
  * <p>
- * Drawing only: no action queue, no playback state and no audio (those belong
- * to the {@link Engine}). Bars are composed into an off-screen image through
- * direct pixel writes for efficiency, and {@link #present()} blits that image
- * onto the canvas. All geometry (cell size, margins, baseline) is encapsulated
- * here; callers only deal with bar indices and values.
+ * Knows nothing about bars, states or the engine. A caller names a column of
+ * cells, the height of the bar it wants there and a color; this class owns the
+ * cell size, the margins, the baseline row and the buffer where everything is
+ * composed before {@link #present()} blits it onto the canvas. Deciding what
+ * goes on screen is {@link EngineRenderer}'s job.
  * </p>
  */
-class Renderer implements SortView {
+class Renderer {
 
-    /** Minimum allowed cell size in pixels. */
-    public static final int MIN_PIXEL_SIZE = 3;
-    /** Horizontal margin, in cells, left empty on each side of the array. */
-    private static final int SIDE_MARGIN = 2;
-    /** Vertical margin, in cells, kept above the tallest bar. */
-    private static final int TOP_MARGIN = 10;
+    /** Minimum allowed cell size in pixels: the smallest one that holds the frame. */
+    static final int MIN_PIXEL_SIZE = 6;
 
-    private static final Color BASELINE_COLOR = Color.LIGHTBLUE;
-    /** Persistent highlight color of the pivot bar. */
-    private static final Color PIVOT_COLOR = Color.ORANGE;
-    /** Marker color of the first compared element. */
-    private static final Color FIRST_COMPARED_COLOR = Color.DARKGREEN;
-    private static final Color SECOND_COMPARED_COLOR = Color.BLUE;
+    /** Pixel layout of the buffers handed to the writer. */
+    private static final WritablePixelFormat<ByteBuffer> PIXEL_FORMAT =
+            PixelFormat.getByteBgraInstance();
 
     private final GraphicsContext gc;
     private final int width;
@@ -43,13 +33,17 @@ class Renderer implements SortView {
     private final int pixelSize;
     private final int cellWidth;
     private final int cellHeight;
-    private final Color barColor;
+    /** The row every bar stands on, where the markers are stamped. */
+    private final int baselineRow;
     private final Color backgroundColor;
-    /** Off-screen image where bars are composed before being presented. */
-    private final WritableImage backBuffer;
-    private final PixelWriter pixelWriter;
-    /** Reusable buffer for one cell of pixel data, to avoid allocations. */
-    private final byte[] blockBuffer;
+    /** Color of the baseline row, under the bars and their markers. */
+    private final Color baselineColor;
+    /** Frame of every painted region, which outlines the bars. */
+    private final Color borderColor;
+    /** The whole surface in BGRA, written by every primitive and blitted by {@link #present()}. */
+    private final byte[] pixelBuffer;
+    /** Whether the surface changed since the last blit; only {@link #present()} clears it. */
+    private boolean dirty;
 
     /**
      * Creates a new drawing surface.
@@ -58,11 +52,13 @@ class Renderer implements SortView {
      * @param width           canvas width in pixels (must be positive)
      * @param height          canvas height in pixels (must be positive)
      * @param pixelSize       size of each cell in pixels (at least {@link #MIN_PIXEL_SIZE})
-     * @param barColor        color for drawing the array bars
-     * @param backgroundColor color for the background
+     * @param backgroundColor color of the surface between and behind the cells
+     * @param baselineColor   color of the baseline row every bar stands on
+     * @param borderColor     color of the one-pixel frame around every region
      * @throws IllegalArgumentException if gc is null or dimensions are invalid
      */
-    public Renderer(GraphicsContext gc, int width, int height, int pixelSize, Color barColor, Color backgroundColor) {
+    Renderer(GraphicsContext gc, int width, int height, int pixelSize, Color backgroundColor,
+            Color baselineColor, Color borderColor) {
         if (gc == null) {
             throw new IllegalArgumentException("GraphicsContext cannot be null");
         }
@@ -79,196 +75,155 @@ class Renderer implements SortView {
         this.pixelSize = pixelSize;
         this.cellWidth = width / pixelSize;
         this.cellHeight = height / pixelSize;
-        this.barColor = barColor;
+        this.baselineRow = cellHeight - 1;
         this.backgroundColor = backgroundColor;
+        this.baselineColor = baselineColor;
+        this.borderColor = borderColor;
 
-        this.backBuffer = new WritableImage(width, height);
-        this.pixelWriter = backBuffer.getPixelWriter();
-        this.blockBuffer = new byte[pixelSize * pixelSize * 4];
+        this.pixelBuffer = new byte[width * height * 4];
     }
 
-    /** @return how many bars fit on screen, excluding the side margins */
-    public int barCount() {
-        return cellWidth - SIDE_MARGIN;
+    /** @return how many cell columns the surface is wide */
+    int columns() {
+        return cellWidth;
     }
 
-    /** @return the maximum bar value that fits below the top margin */
-    public int maxBarValue() {
-        return cellHeight - TOP_MARGIN;
+    /** @return how many cell rows the surface is tall */
+    int rows() {
+        return cellHeight;
     }
 
-    @Override
-    public void clear() {
-        pixelWriter.setPixels(0, 0, width, height, PixelFormat.getByteBgraInstance(),
-                new byte[width * height * 4], 0, width * 4);
-        gc.setFill(backgroundColor);
-        gc.fillRect(0, 0, width, height);
+    /** Fills the whole surface with the background color and shows it. */
+    void clear() {
+        fillRectangle(0, 0, width, height, backgroundColor);
         present();
     }
 
-    @Override
-    public void drawBars(int[] values) {
-        for (int i = 0; i < values.length; i++) {
-            drawBar(i, values[i], 0);
+    /**
+     * Blits the whole surface buffer onto the canvas, unless nothing was painted
+     * since the last blit: the engine presents on every tick and most of them
+     * change no pixel.
+     */
+    void present() {
+        if (!dirty) {
+            return;
         }
-        drawBaseline();
+        dirty = false;
+        gc.getPixelWriter().setPixels(0, 0, width, height, PIXEL_FORMAT, pixelBuffer, 0,
+                width * 4);
     }
 
-    @Override
-    public void drawBar(int index, int value, double darkness) {
+    /**
+     * Draws the baseline band under the bars: a border frame with the surface
+     * color inside, one cell tall and one cell wider than the array, so the
+     * markers of the last bar stay inside the frame. The count comes from the
+     * engine's bar capacity, so the band always fits; everything below it stays
+     * background.
+     */
+    void drawBaseline(int barCount) {
+        int bandWidth = (barCount + 1) * pixelSize;
+        int top = baselineRow * pixelSize;
+        fillRectangle(0, top, bandWidth, pixelSize, borderColor);
+        fillRectangle(1, top + 1, bandWidth - 2, pixelSize - 2, baselineColor);
+    }
+
+    /**
+     * Makes a column show a bar of the given value and color: the column and the
+     * marker it may carry are replaced, so nothing of what was there survives.
+     * Values are bounded by {@link EngineRenderer#maxBarValue()}, so the bar
+     * always fits the surface; a value of 0 paints nothing.
+     */
+    void drawBar(int index, int value, Color color) {
+        eraseMarker(index);
         clearColumn(index);
-        drawBarShape(index, value, darken(barColor, darkness));
+        if (value <= 0) {
+            return;
+        }
+
+        int left = index * pixelSize;
+        int top = (baselineRow - value) * pixelSize;
+        int height = value * pixelSize;
+        // The outermost ring stays transparent, then the frame, then the color
+        fillRectangle(left + 1, top + 1, pixelSize - 2, height - 2, borderColor);
+        fillRectangle(left + 2, top + 2, pixelSize - 4, height - 4, color);
     }
 
-    @Override
-    public void drawPivotBar(int index, int value, boolean inverted) {
-        clearColumn(index);
-        drawBarShape(index, value, inverted ? PIVOT_COLOR.darker() : PIVOT_COLOR);
+    /**
+     * Erases whatever marker sits under the bar being painted: a bar that is
+     * painted is not taking part in a comparison, so its marker is stale.
+     * Painting a bar is therefore all it takes to clear the cell.
+     */
+    private void eraseMarker(int index) {
+        drawTriangleMarker(index, baselineColor);
     }
 
-    @Override
-    public void drawComparedBar(int index, int value, boolean first) {
-        clearColumn(index);
-        drawBarShape(index, value, first ? FIRST_COMPARED_COLOR : SECOND_COMPARED_COLOR);
-    }
+    /**
+     * Stamps a small upward-pointing triangle in the baseline cell of a column,
+     * one pixel below the frame line so the frame is never touched. Out-of-range
+     * columns are ignored, so callers need not check.
+     */
+    void drawTriangleMarker(int index, Color color) {
+        if (index < 0 || index >= cellWidth) {
+            return;
+        }
 
-    @Override
-    public void showComparison(int i, int j) {
-        // Redrawing the baseline erases any previous markers
-        drawBaseline();
-        drawTriangleMarker(i, cellHeight - 1, FIRST_COMPARED_COLOR);
-        drawTriangleMarker(j, cellHeight - 1, SECOND_COMPARED_COLOR);
-    }
+        dirty = true;
+        byte red = getRed(color);
+        byte green = getGreen(color);
+        byte blue = getBlue(color);
+        int screenX = index * pixelSize + pixelSize / 2;
+        int screenY = baselineRow * pixelSize;
 
-    @Override
-    public void clearComparison() {
-        drawBaseline();
-    }
-
-    @Override
-    public void present() {
-        gc.drawImage(backBuffer, 0, 0);
-    }
-
-    /** Draws a framed bar of the given value sitting on the baseline. */
-    private void drawBarShape(int index, int value, Color color) {
-        fillCells(index, cellHeight - value - 1, 1, value, color);
+        int halfWidth = 0;
+        int rows = pixelSize / 2 - 1;
+        for (int row = 2; row <= rows + 1; row++) {
+            halfWidth++;
+            for (int col = -halfWidth; col <= halfWidth; col++) {
+                setPixel(screenX + col, screenY + row, red, green, blue);
+            }
+        }
     }
 
     /** Clears a bar column, preserving the baseline row. */
     private void clearColumn(int index) {
-        clearCells(index, 0, 1, cellHeight - 1);
+        fillRectangle(index * pixelSize, 0, pixelSize, baselineRow * pixelSize, backgroundColor);
     }
 
-    /** Draws the horizontal baseline on which all bars sit. */
-    private void drawBaseline() {
-        fillCells(0, cellHeight - 1, cellWidth, 1, BASELINE_COLOR);
+    /** @return the red channel of {@code color}, as the byte the buffer takes */
+    private static byte getRed(Color color) {
+        return (byte) (color.getRed() * 255);
     }
 
-    /**
-     * Fills a region of cells with a framed, spaced rectangle of the given
-     * color. Coordinates and sizes are in cells, not pixels.
-     */
-    private void fillCells(int x, int y, int regionWidth, int regionHeight, Color color) {
-        WritablePixelFormat<ByteBuffer> pixelFormat = PixelFormat.getByteBgraInstance();
+    /** @return the green channel of {@code color}, as the byte the buffer takes */
+    private static byte getGreen(Color color) {
+        return (byte) (color.getGreen() * 255);
+    }
 
-        for (int cy = Math.max(0, y); cy < Math.min(cellHeight, y + regionHeight); cy++) {
-            for (int cx = Math.max(0, x); cx < Math.min(cellWidth, x + regionWidth); cx++) {
-                int screenX = cx * pixelSize;
-                int screenY = cy * pixelSize;
+    /** @return the blue channel of {@code color}, as the byte the buffer takes */
+    private static byte getBlue(Color color) {
+        return (byte) (color.getBlue() * 255);
+    }
 
-                boolean leftBorder = (cx == x);
-                boolean rightBorder = (cx == x + regionWidth - 1);
-                boolean topBorder = (cy == y);
-                boolean bottomBorder = (cy == y + regionHeight - 1);
+    /** Writes one opaque pixel of the surface buffer, at surface coordinates. */
+    private void setPixel(int x, int y, byte red, byte green, byte blue) {
+        int pos = (y * width + x) * 4;
+        pixelBuffer[pos] = blue;
+        pixelBuffer[pos + 1] = green;
+        pixelBuffer[pos + 2] = red;
+        pixelBuffer[pos + 3] = (byte) 255;
+    }
 
-                // Transparent buffer: pixels left at alpha 0 are not painted
-                Arrays.fill(blockBuffer, (byte) 0);
-
-                // Leave a one-pixel gap on the left and bottom for spacing
-                int startPx = leftBorder ? 1 : 0;
-                int endPx = pixelSize;
-                int startPy = 0;
-                int endPy = bottomBorder ? pixelSize - 1 : pixelSize;
-
-                for (int py = startPy; py < endPy; py++) {
-                    for (int px = startPx; px < endPx; px++) {
-                        int pos = (py * pixelSize + px) * 4;
-
-                        boolean isFrame = (leftBorder && px == startPx)
-                                || (rightBorder && px == endPx - 1)
-                                || (topBorder && py == startPy)
-                                || (bottomBorder && py == endPy - 1);
-                        if (!isFrame) {
-                            blockBuffer[pos] = (byte) (color.getBlue() * 255);
-                            blockBuffer[pos + 1] = (byte) (color.getGreen() * 255);
-                            blockBuffer[pos + 2] = (byte) (color.getRed() * 255);
-                        }
-                        blockBuffer[pos + 3] = (byte) 255;
-                    }
-                }
-
-                if (screenX + pixelSize <= width && screenY + pixelSize <= height) {
-                    pixelWriter.setPixels(screenX, screenY, pixelSize, pixelSize,
-                            pixelFormat, blockBuffer, 0, pixelSize * 4);
-                }
+    /** Fills a screen rectangle of the buffer with one opaque color. */
+    private void fillRectangle(int screenX, int screenY, int screenWidth, int screenHeight,
+            Color color) {
+        dirty = true;
+        byte red = getRed(color);
+        byte green = getGreen(color);
+        byte blue = getBlue(color);
+        for (int y = screenY; y < screenY + screenHeight; y++) {
+            for (int x = screenX; x < screenX + screenWidth; x++) {
+                setPixel(x, y, red, green, blue);
             }
         }
-    }
-
-    /** Fills a region of cells with the background color. */
-    private void clearCells(int x, int y, int regionWidth, int regionHeight) {
-        WritablePixelFormat<ByteBuffer> pixelFormat = PixelFormat.getByteBgraInstance();
-
-        Arrays.fill(blockBuffer, (byte) 255);
-        for (int pos = 0; pos < blockBuffer.length; pos += 4) {
-            blockBuffer[pos] = (byte) (backgroundColor.getBlue() * 255);
-            blockBuffer[pos + 1] = (byte) (backgroundColor.getGreen() * 255);
-            blockBuffer[pos + 2] = (byte) (backgroundColor.getRed() * 255);
-            blockBuffer[pos + 3] = (byte) 255;
-        }
-
-        for (int cy = Math.max(0, y); cy < Math.min(cellHeight, y + regionHeight); cy++) {
-            for (int cx = Math.max(0, x); cx < Math.min(cellWidth, x + regionWidth); cx++) {
-                int screenX = cx * pixelSize;
-                int screenY = cy * pixelSize;
-                if (screenX + pixelSize <= width && screenY + pixelSize <= height) {
-                    pixelWriter.setPixels(screenX, screenY, pixelSize, pixelSize,
-                            pixelFormat, blockBuffer, 0, pixelSize * 4);
-                }
-            }
-        }
-    }
-
-    /**
-     * Draws a small upward-pointing triangle marker inside a cell, used to
-     * indicate elements being compared.
-     */
-    private void drawTriangleMarker(int x, int y, Color color) {
-        if (x < 0 || x >= cellWidth || y < 0 || y >= cellHeight) {
-            return;
-        }
-
-        int screenX = x * pixelSize + pixelSize / 2;
-        int screenY = y * pixelSize;
-
-        int halfWidth = 0;
-        int rows = Math.max(1, pixelSize / 2 - 1);
-        for (int row = 1; row <= rows; row++) {
-            halfWidth++;
-            for (int col = -halfWidth; col <= halfWidth; col++) {
-                pixelWriter.setColor(screenX + col, screenY + row, color);
-            }
-        }
-    }
-
-    /** @return the color darkened by the given factor in [0, 1] */
-    private static Color darken(Color color, double factor) {
-        if (factor <= 0) {
-            return color;
-        }
-        double scale = 1 - factor;
-        return new Color(color.getRed() * scale, color.getGreen() * scale, color.getBlue() * scale,
-                color.getOpacity());
     }
 }

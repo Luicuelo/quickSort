@@ -3,44 +3,60 @@ package principal;
 import java.util.List;
 
 /**
- * Strategy interface implemented by every sorting algorithm.
+ * Base of every sorting algorithm: each subclass is a strategy the
+ * {@link Engine} replays.
  * <p>
- * Implementations are pure: they only manipulate the received array and report
- * their operations through a {@link SortListener}. They have no dependency on
- * JavaFX, on the animation engine or on any static state, so they can be unit
- * tested in isolation. Adding a new algorithm only requires a new class here
- * and registering it in {@link #all()}.
+ * A subclass carries exactly one run: {@link #sort(int[], Engine)} fixes the
+ * array and the engine as instance state, and the whole sort then manipulates
+ * only them and reports every operation to the engine. No dependency on
+ * JavaFX or on static state, so a subclass can be unit tested against a bare
+ * engine. Adding a new algorithm only requires a new subclass here and
+ * registering it in {@link #all()}.
  * </p>
  */
-public interface SortAlgorithm {
+abstract class SortAlgorithm {
+
+    /** The array being sorted: set when a run starts, used through it. */
+    int[] values;
+    /** The engine every operation is reported to: same lifetime as the array. */
+    Engine engine;
 
     /**
      * Sorts {@code values} in place in ascending order, reporting every
-     * operation to {@code listener} as it happens.
+     * operation to {@code engine} as it happens. The pair is fixed as the
+     * state of the run, so the recursion only ever carries the indices it
+     * actually varies.
      *
-     * @param values   the array to sort
-     * @param listener receiver of the reported operations
+     * @param values the array to sort
+     * @param engine receiver of the reported operations
      */
-    void sort(int[] values, SortListener listener);
+    final void sort(int[] values, Engine engine) {
+        this.values = values;
+        this.engine = engine;
+        sort();
+    }
+
+    /** Sorts the array of the current run, working on the stored engine. */
+    abstract void sort();
 
     /**
      * Whether comparisons should tint the compared bars. Algorithms whose
      * comparisons are fast and local (adjacent swaps, merging heads) read
      * better with baseline markers only; the default is to tint.
      */
-    default boolean tintsComparisons() {
+    boolean tintsComparisons() {
         return true;
     }
 
     /**
-     * Swaps two elements and reports the operation to the listener.
-     * Shared helper so every implementation reports swaps consistently.
+     * Swaps the elements at {@code i} and {@code j} and reports the operation.
+     * Shared primitive so every subclass reports swaps consistently.
      */
-    static void swap(int[] values, int i, int j, SortListener listener) {
+    void swap(int i, int j) {
         int temp = values[i];
         values[i] = values[j];
         values[j] = temp;
-        listener.onSwap(i, j);
+        engine.onSwap(i, j);
     }
 
     /**
@@ -52,7 +68,8 @@ public interface SortAlgorithm {
                 new BubbleSortAlgorithm(),
                 new SelectionSortAlgorithm(),
                 new InsertionSortAlgorithm(),
-                new MergeSortAlgorithm());
+                new MergeSortAlgorithm(),
+                new HeapSortAlgorithm());
     }
 }
 
@@ -64,23 +81,27 @@ public interface SortAlgorithm {
  * Space complexity: O(log n) for the recursion stack.
  * </p>
  */
-class QuickSortAlgorithm implements SortAlgorithm {
+class QuickSortAlgorithm extends SortAlgorithm {
 
     @Override
-    public void sort(int[] values, SortListener listener) {
-        quickSort(values, 0, values.length - 1, listener);
+    void sort() {
+        quickSort(0, values.length - 1);
     }
 
-    private static void quickSort(int[] values, int low, int high, SortListener listener) {
-        // Base case: a subarray of 0 or 1 elements is already sorted
-        if (high <= low) {
+    private void quickSort(int low, int high) {
+        if (high < low) {
+            return;
+        }
+        if (high == low) {
+            // A lone element between two partitions is final in its position
+            engine.onSettled(high);
             return;
         }
 
-        listener.onRange(low, high);
+        engine.onRange(low, high);
         int pivotIndex = high;
         int pivotValue = values[pivotIndex];
-        listener.onPivot(pivotIndex);
+        engine.onPivot(pivotIndex);
 
         int i = low;        // left pointer
         int j = high - 1;   // right pointer (excluding the pivot)
@@ -89,15 +110,18 @@ class QuickSortAlgorithm implements SortAlgorithm {
         while (i <= j) {
             // Advance the left pointer while elements belong on the left side
             while (i <= j) {
-                listener.onCompare(i, pivotIndex);
+                engine.onCompare(i, pivotIndex);
                 if (values[i] > pivotValue) {
+                    // Parked: it stays flagged while the right pointer searches
+                    // for the counterpart it will be exchanged with
+                    engine.onCandidate(i);
                     break;
                 }
                 i++;
             }
             // Move the right pointer back while elements belong on the right side
             while (i <= j) {
-                listener.onCompare(j, pivotIndex);
+                engine.onCompare(j, pivotIndex);
                 if (values[j] <= pivotValue) {
                     break;
                 }
@@ -105,7 +129,7 @@ class QuickSortAlgorithm implements SortAlgorithm {
             }
             // Both pointers stopped on misplaced elements: exchange them
             if (i < j) {
-                SortAlgorithm.swap(values, i, j, listener);
+                swap(i, j);
                 i++;
                 j--;
             }
@@ -113,11 +137,13 @@ class QuickSortAlgorithm implements SortAlgorithm {
 
         // Place the pivot between the two partitions (only if necessary)
         if (i != pivotIndex && values[i] > pivotValue) {
-            SortAlgorithm.swap(values, i, pivotIndex, listener);
+            swap(i, pivotIndex);
         }
+        // Smaller elements to its left, greater to its right: it is home
+        engine.onSettled(i);
 
-        quickSort(values, low, i - 1, listener);
-        quickSort(values, i + 1, high, listener);
+        quickSort(low, i - 1);
+        quickSort(i + 1, high);
     }
 
     @Override
@@ -135,30 +161,39 @@ class QuickSortAlgorithm implements SortAlgorithm {
  * Space complexity: O(1).
  * </p>
  */
-class BubbleSortAlgorithm implements SortAlgorithm {
+class BubbleSortAlgorithm extends SortAlgorithm {
 
     @Override
-    public void sort(int[] values, SortListener listener) {
+    void sort() {
         // After each pass, the element at position i is in its final place
         for (int i = values.length - 1; i > 0; i--) {
             boolean swapped = false;
-            listener.onRange(0, i);
+            engine.onRange(0, i);
             for (int j = 0; j < i; j++) {
-                listener.onCompare(j, j + 1);
+                engine.onCompare(j, j + 1);
                 if (values[j] > values[j + 1]) {
-                    SortAlgorithm.swap(values, j, j + 1, listener);
+                    swap(j, j + 1);
                     swapped = true;
                 }
             }
-            // No swaps in a full pass means the array is already sorted
+            // No swaps in a full pass means the whole active range is ordered
             if (!swapped) {
-                break;
+                for (int k = 0; k <= i; k++) {
+                    engine.onSettled(k);
+                }
+                return;
             }
+            // The pass bubbled the greatest remaining element into position i
+            engine.onSettled(i);
+        }
+        if (values.length > 0) {
+            // Position 1 was the last one placed, which leaves position 0 final
+            engine.onSettled(0);
         }
     }
 
     @Override
-    public boolean tintsComparisons() {
+    boolean tintsComparisons() {
         return false; // fast adjacent comparisons: markers only, less visual noise
     }
 
@@ -176,24 +211,33 @@ class BubbleSortAlgorithm implements SortAlgorithm {
  * Space complexity: O(1).
  * </p>
  */
-class SelectionSortAlgorithm implements SortAlgorithm {
+class SelectionSortAlgorithm extends SortAlgorithm {
 
     @Override
-    public void sort(int[] values, SortListener listener) {
+    void sort() {
         // One by one, move the boundary of the unsorted suffix
         for (int i = 0; i < values.length - 1; i++) {
             int minIndex = i;
-            listener.onRange(i, values.length - 1);
-            listener.onPivot(i);
+            engine.onRange(i, values.length - 1);
+            // Nothing has been tested yet, so the slot itself is the minimum
+            engine.onCandidate(i);
             for (int j = i + 1; j < values.length; j++) {
-                listener.onCompare(j, minIndex);
+                engine.onCompare(j, minIndex);
                 if (values[j] < values[minIndex]) {
+                    // The best so far improves: the flag hops to the new minimum
+                    engine.onCandidate(j);
                     minIndex = j;
                 }
             }
             if (minIndex != i) {
-                SortAlgorithm.swap(values, i, minIndex, listener);
+                swap(i, minIndex);
             }
+            // The smallest of the suffix is now at i and will not move again
+            engine.onSettled(i);
+        }
+        if (values.length > 0) {
+            // The suffix has one element left when the loop ends: it is final
+            engine.onSettled(values.length - 1);
         }
     }
 
@@ -211,27 +255,27 @@ class SelectionSortAlgorithm implements SortAlgorithm {
  * Space complexity: O(1).
  * </p>
  */
-class InsertionSortAlgorithm implements SortAlgorithm {
+class InsertionSortAlgorithm extends SortAlgorithm {
 
     @Override
-    public void sort(int[] values, SortListener listener) {
+    void sort() {
         // The first element is considered sorted; start from the second
         for (int i = 1; i < values.length; i++) {
-            listener.onRange(0, i);
+            engine.onRange(0, i);
             int j = i;
             while (j > 0) {
-                listener.onCompare(j, j - 1);
+                engine.onCompare(j, j - 1);
                 if (values[j] >= values[j - 1]) {
                     break;
                 }
-                SortAlgorithm.swap(values, j, j - 1, listener);
+                swap(j, j - 1);
                 j--;
             }
         }
     }
 
     @Override
-    public boolean tintsComparisons() {
+    boolean tintsComparisons() {
         return false; // fast adjacent comparisons: markers only, less visual noise
     }
 
@@ -253,42 +297,45 @@ class InsertionSortAlgorithm implements SortAlgorithm {
  * Space complexity: O(n).
  * </p>
  */
-class MergeSortAlgorithm implements SortAlgorithm {
+class MergeSortAlgorithm extends SortAlgorithm {
 
     @Override
-    public void sort(int[] values, SortListener listener) {
-        mergeSort(values, 0, values.length - 1, listener);
+    void sort() {
+        mergeSort(0, values.length - 1);
     }
 
-    private static void mergeSort(int[] values, int low, int high, SortListener listener) {
+    private void mergeSort(int low, int high) {
         if (low >= high) {
             return;
         }
-        listener.onRange(low, high);
+        engine.onRange(low, high);
 
         // Base case: two elements are sorted with a single comparison
         if (high - low == 1) {
-            listener.onCompare(low, high);
+            engine.onCompare(low, high);
             if (values[low] > values[high]) {
-                SortAlgorithm.swap(values, low, high, listener);
+                swap(low, high);
             }
             return;
         }
 
         int mid = low + (high - low) / 2;
-        mergeSort(values, low, mid, listener);
-        mergeSort(values, mid + 1, high, listener);
-        merge(values, low, mid, high, listener);
+        mergeSort(low, mid);
+        mergeSort(mid + 1, high);
+        merge(low, mid, high);
     }
 
-    private static void merge(int[] values, int low, int mid, int high, SortListener listener) {
+    private void merge(int low, int mid, int high) {
+        // The recursion left the active range narrowed to its last leaf: the
+        // merge works on both halves again, so the whole range is active
+        engine.onRange(low, high);
         int[] temp = new int[high - low + 1];
         int i = low;
         int j = mid + 1;
         int k = 0;
 
         while (i <= mid && j <= high) {
-            listener.onCompare(i, j);
+            engine.onCompare(i, j);
             if (values[i] <= values[j]) {
                 temp[k++] = values[i++];
             } else {
@@ -303,16 +350,95 @@ class MergeSortAlgorithm implements SortAlgorithm {
         }
 
         System.arraycopy(temp, 0, values, low, temp.length);
-        listener.onRangeRefresh(low, high, values);
+        engine.onRangeRefresh(low, high, values);
     }
 
     @Override
-    public boolean tintsComparisons() {
+    boolean tintsComparisons() {
         return false; // merging heads advance quickly: markers only
     }
 
     @Override
     public String toString() {
         return "MergeSort";
+    }
+}
+
+/**
+ * HeapSort: turns the array into a max-heap in place, then repeatedly swaps the
+ * root -- the largest element of the heap -- into the slot before the sorted
+ * tail and restores the heap property over the shortened range.
+ * <p>
+ * The heap is the array read as a binary tree: the children of {@code k} are
+ * {@code 2k+1} and {@code 2k+2}, so a sift-down is a cascade of swaps along a
+ * root-to-leaf path.
+ * </p>
+ * <p>
+ * Time complexity: O(n log n), worst case included. Space complexity: O(1).
+ * Unstable.
+ * </p>
+ */
+class HeapSortAlgorithm extends SortAlgorithm {
+
+    @Override
+    void sort() {
+        int n = values.length;
+        if (n > 1) {
+            engine.onRange(0, n - 1);
+            // Bottom-up build: every subtree below the root is already a heap
+            for (int root = n / 2 - 1; root >= 0; root--) {
+                siftDown(root, n - 1);
+            }
+            for (int end = n - 1; end >= 1; end--) {
+                engine.onRange(0, end);
+                swap(0, end);
+                // The maximum sits at its final index, outside the heap now
+                engine.onSettled(end);
+                siftDown(0, end - 1);
+            }
+        }
+        if (n > 0) {
+            // The last swap placed the second smallest, which leaves index 0 final
+            engine.onSettled(0);
+        }
+    }
+
+    /**
+     * Sinks the value at {@code root} until the subtree it heads is a heap again,
+     * restricted to the range {@code [0, bound]}.
+     * <p>
+     * Each step reports the node with its children as the active window and parks
+     * the node as the swap candidate, so the sinking value keeps its own colour
+     * while the children take the working green.
+     * </p>
+     */
+    private void siftDown(int root, int bound) {
+        while (true) {
+            int left = 2 * root + 1;
+            if (left > bound) {
+                return; // the root is a leaf: already a heap
+            }
+            int right = Math.min(left + 1, bound);
+            engine.onRange(root, right);
+            engine.onCandidate(root);
+            int largest = left;
+            if (left + 1 <= bound) {
+                engine.onCompare(left + 1, left);
+                if (values[left + 1] > values[left]) {
+                    largest = left + 1;
+                }
+            }
+            engine.onCompare(largest, root);
+            if (values[largest] <= values[root]) {
+                return; // the root dominates both children
+            }
+            swap(root, largest);
+            root = largest;
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "HeapSort";
     }
 }

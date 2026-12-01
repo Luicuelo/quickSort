@@ -22,15 +22,16 @@ import java.util.concurrent.ThreadLocalRandom;
  * Responsibilities are limited to the user interface: building the window and
  * controls, parsing launch parameters, wiring the components together and
  * driving the animation loop. Sorting logic lives in {@link SortAlgorithm}
- * implementations; queue, playback modes and audio live in {@link Engine};
- * drawing lives in {@link Renderer}.
+ * subclasses; queue, playback modes and audio live in {@link Engine};
+ * and drawing lives in {@link EngineRenderer}, which owns the pixel surface
+ * {@link Renderer} it draws through.
  * </p>
  */
 public class QuickSort extends Application {
 
     /** Available bar sizes: smaller bars mean more elements and longer, calmer runs. */
     private enum BarSize {
-        LARGE(16), MEDIUM(10), SMALL(6), TINY(4), MICRO(3);
+        LARGE(16), MEDIUM(10), SMALL(6);
 
         final int pixels;
 
@@ -57,10 +58,13 @@ public class QuickSort extends Application {
     private BarSize barSize = BarSize.LARGE;
 
     private Canvas canvas;
-    private Renderer renderer;
+    /** The drawing pipeline: bar colors, margins and the pixel surface inside. */
+    private EngineRenderer engineRenderer;
     private Engine engine;
     private Sound sound;
     private AnimationTimer animationTimer;
+    /** Turns the timer's pulses into game ticks, so playback ignores refresh rate. */
+    private final Clock.FrameTimer frameTimer = new Clock.FrameTimer();
     private SortAlgorithm currentAlgorithm;
     /** The unsorted array of the current run, kept to replay it with another algorithm. */
     private int[] initialValues;
@@ -129,11 +133,16 @@ public class QuickSort extends Application {
         return controls;
     }
 
-    /** Recreates the drawing surface and the engine for the current bar size. */
+    /** Recreates the drawing pipeline (pixel surface included), the shared
+     * state and the engine for the current bar size. Always followed by a
+     * restart, so the old state goes too. */
     private void rebuildRenderer() {
-        renderer = new Renderer(canvas.getGraphicsContext2D(), canvasWidth, canvasHeight,
-                barSize.pixels, BAR_COLOR, BACKGROUND_COLOR);
-        engine = new Engine(renderer, sound);
+        // The shared screen state is born here and lives only in the two
+        // consumers it is handed to; QuickSort keeps no reference to it
+        State state = new State();
+        engineRenderer = new EngineRenderer(canvas.getGraphicsContext2D(), canvasWidth,
+                canvasHeight, barSize.pixels, BAR_COLOR, BACKGROUND_COLOR, state);
+        engine = new Engine(engineRenderer, sound, state);
     }
 
     private Button createButton(String text, Runnable action) {
@@ -154,7 +163,8 @@ public class QuickSort extends Application {
      */
     private void restart(boolean generateNewArray) {
         if (generateNewArray || initialValues == null) {
-            initialValues = generateRandomArray(renderer.barCount(), renderer.maxBarValue());
+            initialValues = generateRandomArray(engineRenderer.barCount(),
+                    engineRenderer.maxBarValue());
         }
         engine.prepare(initialValues, currentAlgorithm.tintsComparisons());
         currentAlgorithm.sort(initialValues.clone(), engine);
@@ -168,13 +178,21 @@ public class QuickSort extends Application {
         return values;
     }
 
-    /** Drives the engine with one tick per frame. */
+    /**
+     * Drives the engine with the ticks that fit in each pulse. The screen may
+     * pulse at any refresh rate; {@link Clock.FrameTimer} hands out the number
+     * of ticks that elapsed time accounts for, so the run plays at the same
+     * speed whether the monitor is 60 or 144 Hz.
+     */
     private void startAnimationLoop() {
         animationTimer = new AnimationTimer() {
             @Override
             public void handle(long now) {
                 try {
-                    engine.tick();
+                    int ticks = frameTimer.ticksFor(now);
+                    for (int i = 0; i < ticks; i++) {
+                        engine.tick();
+                    }
                 } catch (RuntimeException e) {
                     System.err.println("Animation error: " + e.getMessage());
                     stop();
