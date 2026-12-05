@@ -4,11 +4,14 @@ import java.util.EnumMap;
 
 /**
  * What is on screen: the values the bars show and the marks they carry, with the
- * vocabulary those marks are named in.
+ * vocabulary those marks are named in, plus the run policies that decide how a
+ * position is painted.
  * <p>
  * One object, owned by the application and handed to the {@link Engine} and the
  * {@link SortRenderer}: the engine mutates it, the renderer reads what it needs
- * from it, and neither keeps a copy of either part.
+ * from it, and neither keeps a copy of either part. Policies are read from here
+ * for the same reason: a flag one of them sets and the other obeys has a single
+ * home.
  * </p>
  */
 public final class State {
@@ -27,7 +30,10 @@ public final class State {
         SETTLED(false),
         /** The element the partition is being decided against. */
         PIVOT(true),
-        /** Waiting for the exchange that will consume it. */
+        /**
+         * Singled out to take the next exchange: a value parked out of place, or
+         * the best found so far.
+         */
         CANDIDATE(true);
 
         /** Whether at most one bar can be in this state at a time. */
@@ -47,10 +53,30 @@ public final class State {
     private int[] values;
     /** Which bars carry a mark (pivot, candidate, settled) and where the window is. */
     private final BarMarks marks = new BarMarks();
+    /**
+     * Run policy: when false, comparisons show their baseline markers only, with
+     * no tint on the compared bars.
+     */
+    private boolean tintComparisons;
+    /**
+     * Whether the array is being read as a binary heap: an unmarked bar is then
+     * shaded by its tree level instead of by the subarray being worked on.
+     */
+    private boolean heapLevels;
 
     /** @return the marks on the bars, mutated only by the engine */
     BarMarks marks() {
         return marks;
+    }
+
+    /** @return whether comparisons tint the compared bars */
+    boolean tintComparisons() {
+        return tintComparisons;
+    }
+
+    /** @return whether a position's level decides its look instead of the window */
+    boolean heapLevels() {
+        return heapLevels;
     }
 
     /** @return the values the bars show, mutated only by the engine */
@@ -61,9 +87,16 @@ public final class State {
     /**
      * Starts a fresh run on a copy of the given array: the caller's array is not
      * retained, and no mark from the previous run survives.
+     *
+     * @param values          the values the bars will show
+     * @param tintComparisons whether comparisons tint the compared bars
+     * @param heapLevels      whether positions are read as a heap, so their level
+     *                        decides the look of an unmarked bar
      */
-    void begin(int[] values) {
+    void begin(int[] values, boolean tintComparisons, boolean heapLevels) {
         this.values = values.clone();
+        this.tintComparisons = tintComparisons;
+        this.heapLevels = heapLevels;
         marks.reset(this.values.length);
     }
 
@@ -104,6 +137,11 @@ public final class State {
         void setWindow(int low, int high) {
             this.low = low;
             this.high = high;
+        }
+
+        /** @return the first position of the subarray being worked on */
+        int windowStart() {
+            return low;
         }
 
         /** @return how the given bar looks */

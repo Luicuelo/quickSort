@@ -9,9 +9,10 @@ import javafx.scene.paint.Color;
  * Turns bar positions into bars, flags and markers by reading the shared
  * {@link State}, which is where every fact about what is on screen lives, and
  * hands the resulting primitives to the {@link Renderer} it creates and owns.
- * The palette of the bars, the mapping from a bar state to its color, the
- * precedence between the markers and the margins that bound the array are
- * decided here; no pixel arithmetic.
+ * The palette of the bars, the mapping from a bar state -- and, when the array
+ * is read as a heap, from the bar's tree level and its place in the subtree
+ * being evaluated -- to its color, the precedence between the markers and the
+ * margins that bound the array are decided here; no pixel arithmetic.
  * </p>
  */
 class EngineRenderer implements SortRenderer {
@@ -28,6 +29,18 @@ class EngineRenderer implements SortRenderer {
     private static final Color PIVOT_MARKER_COLOR = Color.GOLD;
     /** Bar color of a swap candidate parked while its counterpart is sought. */
     private static final Color CANDIDATE_COLOR = Color.MAROON;
+    /** Gray of the root's level: nearly black, so the top of the tree reads first. */
+    private static final double LEVEL_GRAY_ROOT = 0.08;
+    /** Gray added per tree level: every level is lighter than the one above it. */
+    private static final double LEVEL_GRAY_STEP = 0.12;
+    /** Lightest gray the ramp reaches, however deep the tree goes. */
+    private static final double LEVEL_GRAY_LIGHTEST = 0.92;
+    /** Muted green pushed into a bar of the evaluated group, as far as the room
+     * left in its level allows: enough to read green at the middle of the ramp. */
+    private static final double GROUP_PUSH = 0.18;
+    /** Luminance weights (Rec. 601): green holds 0.587 and red plus blue 0.413,
+     * so red and blue pay back one over this for every point green gains. */
+    private static final double GREEN_SHARE = (0.299 + 0.114) / 0.587;
     /** Baseline row color: slightly stronger than the settled bars, so the
      * floor stays visible under the markers. */
     private static final Color BASELINE_COLOR = Color.LIGHTSKYBLUE;
@@ -108,7 +121,7 @@ class EngineRenderer implements SortRenderer {
     @Override
     public void drawBar(int index) {
         State.BarState barState = state.marks().stateAt(index);
-        renderer.drawBar(index, state.values()[index], colorFor(barState));
+        renderer.drawBar(index, state.values()[index], colorFor(index, barState));
         if (barState == State.BarState.CANDIDATE) {
             renderer.drawTriangleMarker(index, CANDIDATE_COLOR);
         }
@@ -148,8 +161,19 @@ class EngineRenderer implements SortRenderer {
         }
     }
 
-    /** The one place where a bar state becomes a color. */
-    private Color colorFor(State.BarState barState) {
+    /**
+     * The one place where a bar becomes a color. A mark wins: a bar marked
+     * settled, pivot or candidate keeps its color even when the array is read as
+     * a heap, so the sorted tail leaves the tree visibly and the sinking node
+     * keeps its own. An unmarked bar takes the gray of its tree level when the
+     * array is read as a heap -- in the muted green of the group when it belongs
+     * to the node being evaluated -- and the color of its position otherwise.
+     */
+    private Color colorFor(int index, State.BarState barState) {
+        if (state.heapLevels() && !state.marks().isMarked(index)) {
+            double shade = shadeOf(index);
+            return inEvaluatedGroup(index) ? groupColor(shade) : Color.gray(shade);
+        }
         return switch (barState) {
             case ACTIVE -> activeColor;
             case PARKED -> parkedColor;
@@ -157,6 +181,41 @@ class EngineRenderer implements SortRenderer {
             case PIVOT -> PIVOT_COLOR;
             case CANDIDATE -> CANDIDATE_COLOR;
         };
+    }
+
+    /** @return the luminance of the tree level the given position sits on */
+    private double shadeOf(int index) {
+        double shade = LEVEL_GRAY_ROOT + LEVEL_GRAY_STEP * SortAlgorithm.Heap.level(index);
+        return Math.min(LEVEL_GRAY_LIGHTEST, shade);
+    }
+
+    /**
+     * Whether the position belongs to the node being evaluated: the node itself or
+     * one of its two children. In a heap run the engine reports the window the
+     * node heads, and that window starts at the node, so the group needs no mark
+     * of its own. A position that fell out of the heap carries a mark, so it has a
+     * mark of its own and never reaches this test.
+     */
+    private boolean inEvaluatedGroup(int index) {
+        int node = state.marks().windowStart();
+        return index == node || SortAlgorithm.Heap.isChild(node, index);
+    }
+
+    /**
+     * The muted green of a bar in the evaluated group: the very luminance of the
+     * gray of its level, gained in green and paid back by red and blue, so the
+     * level still reads. The gain shrinks to the room left before a channel
+     * clamps, so both ends of the ramp fade to gray instead of faking a level
+     * they are not on.
+     * <p>
+     * It lives in the same family as the working colors, so the comparison tint
+     * does not erase it: the tint is the pure, saturated green of the same patch.
+     * </p>
+     */
+    private static Color groupColor(double shade) {
+        double gain = Math.min(GROUP_PUSH, Math.min(1 - shade, shade * GREEN_SHARE));
+        double paid = gain / GREEN_SHARE;
+        return new Color(shade - paid, shade + gain, shade - paid, 1);
     }
 
     /** @return the color darkened by the given factor in [0, 1] */

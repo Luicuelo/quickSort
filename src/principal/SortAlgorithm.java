@@ -49,6 +49,16 @@ abstract class SortAlgorithm {
     }
 
     /**
+     * Whether the array is read as a binary heap, so the look of a bar follows
+     * its tree level instead of the subarray being worked on. Only the
+     * algorithm whose structure is the heap itself declares it; the default
+     * keeps the flat positional look.
+     */
+    boolean readsAsHeap() {
+        return false;
+    }
+
+    /**
      * Swaps the elements at {@code i} and {@code j} and reports the operation.
      * Shared primitive so every subclass reports swaps consistently.
      */
@@ -70,6 +80,115 @@ abstract class SortAlgorithm {
                 new InsertionSortAlgorithm(),
                 new MergeSortAlgorithm(),
                 new HeapSortAlgorithm());
+    }
+
+    /**
+     * The array read as a binary heap: the geometry of the tree, with no values,
+     * no marks and no colors.
+     * <p>
+     * The position {@code k} holds a node whose children are {@code 2k+1} and
+     * {@code 2k+2}, so level {@code d} covers the positions
+     * {@code [2^d - 1, 2^(d+1) - 2]}. The mapping only depends on the position,
+     * so it survives while the heap shrinks: a heap is always a prefix of the
+     * array.
+     * </p>
+     * <p>
+     * The initial size fixes the levels and the end fixes where the tree stops
+     * at this moment of the run, so an instance is the heap of one run. The
+     * renderer knows nothing of a run's progress, so it uses the static
+     * arithmetic, which asks about a position alone.
+     * </p>
+     */
+    static final class Heap {
+
+        /** The position of the root, which heads the tree and holds its maximum. */
+        static final int ROOT = 0;
+
+        /**
+         * Number of positions the heap covers when the run starts. Extraction
+         * shrinks the heap but not this number, so the name says which of the
+         * two sizes it is.
+         */
+        private final int initialSize;
+
+        /** Last position that still belongs to the heap, inclusive. */
+        private int end;
+
+        /** @param initialSize number of positions the heap covers when the run starts */
+        Heap(int initialSize) {
+            this.initialSize = initialSize;
+            this.end = initialSize - 1;
+        }
+
+        /**
+         * Takes the last position out of the heap, once the value it held has left
+         * for its final place. One call per extracted maximum.
+         * <p>
+         * The root never leaves: n positions hold n - 1 maxima to extract, and the
+         * one left at the root is the minimum of the run.
+         * </p>
+         */
+        void shrink() {
+            assert end > 0 : "the root stays in the heap";
+            end--;
+        }
+
+        /**
+         * @param node parent position
+         * @return the position of its first child, or -1 when it fell out of the
+         *         heap
+         */
+        int leftChild(int node) {
+            int child = 2 * node + 1;
+            return child <= end ? child : -1;
+        }
+
+        /**
+         * @param node parent position
+         * @return the position of its second child, or -1 when it fell out of the
+         *         heap
+         */
+        int rightChild(int node) {
+            int child = 2 * node + 2;
+            return child <= end ? child : -1;
+        }
+
+        /**
+         * Whether a position hangs from a node as one of its two children: pure
+         * arithmetic of the tree, with no heap behind it.
+         * <p>
+         * It ignores the boundary of the run, because a static method of a nested
+         * type cannot see {@link #end}. The caller has to cross that boundary
+         * himself: the algorithm compares against its own heap, and the renderer --
+         * which knows nothing of a run's progress -- leans on the marks instead,
+         * since every position is settled before the {@link #shrink()} that drops
+         * it. Outside the boundary there is therefore nothing unmarked left to
+         * paint, and the group test never has to ask where the tree stops.
+         * </p>
+         *
+         * @param node parent position
+         * @param index position to test
+         * @return whether the position is one of its two children
+         */
+        static boolean isChild(int node, int index) {
+            return index == 2 * node + 1 || index == 2 * node + 2;
+        }
+
+        /**
+         * @param node position
+         * @return the level it sits on, 0 for the root
+         */
+        static int level(int node) {
+            return 31 - Integer.numberOfLeadingZeros(node + 1);
+        }
+
+        /**
+         * @return the last position that heads a subtree, of the heap as built:
+         *         it answers for the build pass, before any extraction
+         */
+        int lastInternal() {
+            return initialSize / 2 - 1;
+        }
     }
 }
 
@@ -99,9 +218,8 @@ class QuickSortAlgorithm extends SortAlgorithm {
         }
 
         engine.onRange(low, high);
-        int pivotIndex = high;
-        int pivotValue = values[pivotIndex];
-        engine.onPivot(pivotIndex);
+        int pivotValue = values[high];
+        engine.onPivot(high);
 
         int i = low;        // left pointer
         int j = high - 1;   // right pointer (excluding the pivot)
@@ -110,7 +228,7 @@ class QuickSortAlgorithm extends SortAlgorithm {
         while (i <= j) {
             // Advance the left pointer while elements belong on the left side
             while (i <= j) {
-                engine.onCompare(i, pivotIndex);
+                engine.onCompare(i, high);
                 if (values[i] > pivotValue) {
                     // Parked: it stays flagged while the right pointer searches
                     // for the counterpart it will be exchanged with
@@ -121,7 +239,7 @@ class QuickSortAlgorithm extends SortAlgorithm {
             }
             // Move the right pointer back while elements belong on the right side
             while (i <= j) {
-                engine.onCompare(j, pivotIndex);
+                engine.onCompare(j, high);
                 if (values[j] <= pivotValue) {
                     break;
                 }
@@ -136,8 +254,8 @@ class QuickSortAlgorithm extends SortAlgorithm {
         }
 
         // Place the pivot between the two partitions (only if necessary)
-        if (i != pivotIndex && values[i] > pivotValue) {
-            swap(i, pivotIndex);
+        if (i != high && values[i] > pivotValue) {
+            swap(i, high);
         }
         // Smaller elements to its left, greater to its right: it is home
         engine.onSettled(i);
@@ -369,9 +487,9 @@ class MergeSortAlgorithm extends SortAlgorithm {
  * root -- the largest element of the heap -- into the slot before the sorted
  * tail and restores the heap property over the shortened range.
  * <p>
- * The heap is the array read as a binary tree: the children of {@code k} are
- * {@code 2k+1} and {@code 2k+2}, so a sift-down is a cascade of swaps along a
- * root-to-leaf path.
+ * The heap is the array read as a binary tree (see {@link Heap}), so a sift-down
+ * is a cascade of swaps along a root-to-leaf path and the build runs one level
+ * at a time, from the level above the leaves up to the root.
  * </p>
  * <p>
  * Time complexity: O(n log n), worst case included. Space complexity: O(1).
@@ -380,61 +498,85 @@ class MergeSortAlgorithm extends SortAlgorithm {
  */
 class HeapSortAlgorithm extends SortAlgorithm {
 
+    /** The heap of the current run: the array read as a tree. */
+    private Heap heap;
+
     @Override
     void sort() {
-        int n = values.length;
-        if (n > 1) {
-            engine.onRange(0, n - 1);
-            // Bottom-up build: every subtree below the root is already a heap
-            for (int root = n / 2 - 1; root >= 0; root--) {
-                siftDown(root, n - 1);
+        int size = values.length;
+        if (size > 1) {
+            heap = new Heap(size);
+            engine.onRange(Heap.ROOT, size - 1);
+            // Bottom-up build: a node's children always sit further right, so
+            // walking back from the last parent leaves every subtree a heap
+            for (int node = heap.lastInternal(); node >= Heap.ROOT; node--) {
+                siftDown(node);
             }
-            for (int end = n - 1; end >= 1; end--) {
-                engine.onRange(0, end);
-                swap(0, end);
-                // The maximum sits at its final index, outside the heap now
-                engine.onSettled(end);
-                siftDown(0, end - 1);
+            for (int last = size - 1; last >= 1; last--) {
+
+                engine.onRange(Heap.ROOT, last);
+                swap(Heap.ROOT, last);
+                engine.onCandidate(Heap.ROOT);
+                // The maximum sits at its final position, outside the heap now
+                engine.onSettled(last);
+                heap.shrink();
+                siftDown(Heap.ROOT);
             }
         }
-        if (n > 0) {
-            // The last swap placed the second smallest, which leaves index 0 final
-            engine.onSettled(0);
+        if (size > 0) {
+            // The last swap placed the second smallest, which leaves the root final
+            engine.onSettled(Heap.ROOT);
         }
     }
 
     /**
-     * Sinks the value at {@code root} until the subtree it heads is a heap again,
-     * restricted to the range {@code [0, bound]}.
+     * Sinks the value at {@code node} until the subtree it heads is a heap again,
+     * inside the heap of the run.
      * <p>
-     * Each step reports the node with its children as the active window and parks
-     * the node as the swap candidate, so the sinking value keeps its own colour
-     * while the children take the working green.
+     * Children are asked for by node and come back as {@code -1} once they have
+     * fallen out of the heap, so this loop never compares a position against the
+     * end: the deepest node of the shrinking heap is simply a leaf, and a parent
+     * with a single child simply gets no second one.
      * </p>
+     * <p>
+     * Each step reports the window the node heads, and that window starts at the
+     * node itself: the screen paints the node and its two children as the group
+     * being evaluated. Nothing is parked here, because nothing is known yet: the
+     * value has not been found out of place, and the exchange, if it comes, will
+     * report itself.
+     * </p>
+     *
+     * The heap is the one of the run, so it already knows how far it reaches.
+     *
+     * @param node position of the value that has to sink
      */
-    private void siftDown(int root, int bound) {
+    private void siftDown(int node) {
         while (true) {
-            int left = 2 * root + 1;
-            if (left > bound) {
-                return; // the root is a leaf: already a heap
+            int left = heap.leftChild(node);
+            if (left < 0) {
+                return; // no child inside the heap: the node is a leaf of it
             }
-            int right = Math.min(left + 1, bound);
-            engine.onRange(root, right);
-            engine.onCandidate(root);
+            int right = heap.rightChild(node);
+            engine.onRange(node, right < 0 ? left : right);
             int largest = left;
-            if (left + 1 <= bound) {
-                engine.onCompare(left + 1, left);
-                if (values[left + 1] > values[left]) {
-                    largest = left + 1;
+            if (right >= 0) {
+                engine.onCompare(right, left);
+                if (values[right] > values[left]) {
+                    largest = right;
                 }
             }
-            engine.onCompare(largest, root);
-            if (values[largest] <= values[root]) {
-                return; // the root dominates both children
+            engine.onCompare(largest, node);
+            if (values[largest] <= values[node]) {
+                return; // the node dominates both children
             }
-            swap(root, largest);
-            root = largest;
+            swap(node, largest);
+            node = largest;
         }
+    }
+
+    @Override
+    boolean readsAsHeap() {
+        return true; // here the array and the tree are the same thing
     }
 
     @Override

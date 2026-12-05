@@ -166,7 +166,8 @@ public class QuickSort extends Application {
             initialValues = generateRandomArray(engineRenderer.barCount(),
                     engineRenderer.maxBarValue());
         }
-        engine.prepare(initialValues, currentAlgorithm.tintsComparisons());
+        engine.prepare(initialValues, currentAlgorithm.tintsComparisons(),
+                currentAlgorithm.readsAsHeap());
         currentAlgorithm.sort(initialValues.clone(), engine);
     }
 

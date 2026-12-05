@@ -135,10 +135,9 @@ public class Engine {
     /** The action currently on screen, or {@code null} when none is playing. */
     private Action<?> currentAction;
 
-    /** The values on screen and the marks on the bars; mutated only during playback. */
+    /** The values on screen, the marks on the bars and the run policies;
+     * mutated only during playback. */
     private final State state;
-    /** Run policy: when false, comparisons show baseline markers only. */
-    private boolean tintComparisons = true;
     private boolean running = false;
     /** Auto-stop request: pause as soon as the action on screen closes. */
     private boolean autoStop = false;
@@ -155,15 +154,16 @@ public class Engine {
      *
      * @param tintComparisons whether comparisons tint the compared bars or
      *                        only show baseline markers
+     * @param heapLevels      whether the array is read as a heap, so the look of
+     *                        an unmarked bar follows its tree level
      */
-    public void prepare(int[] values, boolean tintComparisons) {
+    public void prepare(int[] values, boolean tintComparisons, boolean heapLevels) {
         queue.clear();
         currentAction = null;
         clock.reset();
         running = false;
         autoStop = false;
-        this.tintComparisons = tintComparisons;
-        state.begin(values);
+        state.begin(values, tintComparisons, heapLevels);
         sortRenderer.clear();
         sortRenderer.drawBars();
         sortRenderer.present();
@@ -379,7 +379,7 @@ public class Engine {
             int first = target.i();
             int second = target.j();
             // The tint comes first: painting a bar clears the marker under it
-            if (tintComparisons) {
+            if (state.tintComparisons()) {
                 if (!state.marks().isMarked(first)) {
                     sortRenderer.drawWorkingBar(first, COMPARE_INTENSITY);
                 }
