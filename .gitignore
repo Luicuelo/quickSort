@@ -28,6 +28,7 @@ out/
 hs_err_pid*
 replay_pid*
 .idea/
+.vscode/
 .gitattributes
 quickSort.iml
 ia.txt
